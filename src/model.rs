@@ -1,6 +1,12 @@
 use crate::algebra::*;
 use crate::mt19937_rng::PythonRandom;
 
+const FLASH_BLOCK: usize = 4;
+
+fn ceil_div(a: usize, b: usize) -> usize {
+    (a + b - 1) / b
+}
+
 pub struct AdamState {
     pub m: Matrix,
     pub v: Matrix,
@@ -25,7 +31,8 @@ pub struct Cache {
     pub keys: Matrix,
     pub values: Matrix,
     pub attn_output: Matrix,
-    pub attn_probs_by_head: Vec<Matrix>,
+    pub attn_m_by_head: Vec<Vec<f32>>,
+    pub attn_l_by_head: Vec<Vec<f32>>,
 
     pub mlp_residual_input: Matrix,
     pub mlp_norm: Matrix,
@@ -60,6 +67,192 @@ pub struct GPT {
     pub lm_head: Matrix,
 
     pub adam: Vec<AdamState>,
+}
+
+fn flash_attention_forward_head(
+    queries: &Matrix,
+    keys: &Matrix,
+    values: &Matrix,
+    attn_output: &mut Matrix,
+    head_start: usize,
+    head_end: usize,
+    head_dim: usize,
+    seq_len: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let num_q_blocks = ceil_div(seq_len, FLASH_BLOCK);
+    let num_k_blocks = ceil_div(seq_len, FLASH_BLOCK);
+
+    let mut m = vec![f32::NEG_INFINITY; seq_len];
+    let mut l = vec![0.0f32; seq_len];
+
+    for bq in 0..num_q_blocks {
+        let q_start = bq * FLASH_BLOCK;
+        let q_end = (q_start + FLASH_BLOCK).min(seq_len);
+
+        for bk in 0..num_k_blocks {
+            let k_start = bk * FLASH_BLOCK;
+            let k_end = (k_start + FLASH_BLOCK).min(seq_len);
+
+            if k_start > q_end - 1 {
+                break;
+            }
+
+            for q in q_start..q_end {
+                let actual_k_len = k_end - k_start;
+                let mut scores = [0.0f32; FLASH_BLOCK];
+
+                for ki in 0..actual_k_len {
+                    let k = k_start + ki;
+                    let mut dot = 0.0f32;
+                    for r in head_start..head_end {
+                        dot += keys[(r, k)] * queries[(r, q)];
+                    }
+                    scores[ki] = dot * scale;
+                }
+
+                for ki in 0..actual_k_len {
+                    let k = k_start + ki;
+                    if k > q {
+                        scores[ki] = f32::NEG_INFINITY;
+                    }
+                }
+
+                let mut block_max = f32::NEG_INFINITY;
+                for ki in 0..actual_k_len {
+                    if scores[ki] > block_max {
+                        block_max = scores[ki];
+                    }
+                }
+
+                let m_new = m[q].max(block_max);
+
+                let old_scale = if m[q] == f32::NEG_INFINITY {
+                    0.0
+                } else {
+                    (m[q] - m_new).exp()
+                };
+
+                let mut p = [0.0f32; FLASH_BLOCK];
+                let mut p_sum = 0.0f32;
+                for ki in 0..actual_k_len {
+                    if scores[ki] != f32::NEG_INFINITY {
+                        p[ki] = (scores[ki] - m_new).exp();
+                    }
+                    p_sum += p[ki];
+                }
+
+                let l_new = old_scale * l[q] + p_sum;
+
+                if l_new == 0.0 {
+                    m[q] = m_new;
+                    l[q] = l_new;
+                    continue;
+                }
+
+                let rescale_old = old_scale * l[q] / l_new;
+                let scale_new = 1.0 / l_new;
+
+                for r in head_start..head_end {
+                    attn_output[(r, q)] *= rescale_old;
+                    for ki in 0..actual_k_len {
+                        let k = k_start + ki;
+                        attn_output[(r, q)] += scale_new * p[ki] * values[(r, k)];
+                    }
+                }
+
+                m[q] = m_new;
+                l[q] = l_new;
+            }
+        }
+    }
+
+    (m, l)
+}
+
+fn flash_attention_backward_head(
+    attn_output_grad: &Matrix,
+    queries: &Matrix,
+    keys: &Matrix,
+    values: &Matrix,
+    attn_output: &Matrix,
+    m_vec: &[f32],
+    l_vec: &[f32],
+    queries_grad: &mut Matrix,
+    keys_grad: &mut Matrix,
+    values_grad: &mut Matrix,
+    head_start: usize,
+    head_end: usize,
+    head_dim: usize,
+    seq_len: usize,
+) {
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let num_q_blocks = ceil_div(seq_len, FLASH_BLOCK);
+    let num_k_blocks = ceil_div(seq_len, FLASH_BLOCK);
+
+    let mut d_vec = vec![0.0f32; seq_len];
+    for q in 0..seq_len {
+        for r in head_start..head_end {
+            d_vec[q] += attn_output_grad[(r, q)] * attn_output[(r, q)];
+        }
+    }
+
+    for bq in 0..num_q_blocks {
+        let q_start = bq * FLASH_BLOCK;
+        let q_end = (q_start + FLASH_BLOCK).min(seq_len);
+
+        for bk in 0..num_k_blocks {
+            let k_start = bk * FLASH_BLOCK;
+            let k_end = (k_start + FLASH_BLOCK).min(seq_len);
+
+            if k_start > q_end - 1 {
+                break;
+            }
+
+            for q in q_start..q_end {
+                if l_vec[q] == 0.0 {
+                    continue;
+                }
+
+                let actual_k_len = k_end - k_start;
+
+                for ki in 0..actual_k_len {
+                    let k = k_start + ki;
+
+                    let mut dot = 0.0f32;
+                    for r in head_start..head_end {
+                        dot += keys[(r, k)] * queries[(r, q)];
+                    }
+                    let s = dot * scale;
+
+                    let p = if k > q {
+                        0.0
+                    } else {
+                        (s - m_vec[q]).exp() / l_vec[q]
+                    };
+
+                    let mut dp = 0.0f32;
+                    for r in head_start..head_end {
+                        dp += attn_output_grad[(r, q)] * values[(r, k)];
+                    }
+
+                    let ds = p * (dp - d_vec[q]);
+
+                    for r in head_start..head_end {
+                        values_grad[(r, k)] += p * attn_output_grad[(r, q)];
+                    }
+
+                    for r in head_start..head_end {
+                        queries_grad[(r, q)] += ds * keys[(r, k)] * scale;
+                    }
+
+                    for r in head_start..head_end {
+                        keys_grad[(r, k)] += ds * queries[(r, q)] * scale;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl GPT {
@@ -143,43 +336,18 @@ impl GPT {
         let values = Matrix::matmul(&self.attn_wv, &attn_norm);
 
         let mut attn_output = Matrix::new(self.n_embd, seq_len);
-        let mut attn_probs_by_head = vec![];
+        let mut attn_m_by_head = Vec::with_capacity(self.n_head);
+        let mut attn_l_by_head = Vec::with_capacity(self.n_head);
 
         for h in 0..self.n_head {
-
             let head_start = h * self.head_dim;
             let head_end = head_start + self.head_dim;
-
-            let mut score_matrix = Matrix::new(seq_len, seq_len);
-
-            for i in 0..seq_len {
-                for j in 0..seq_len {
-                    let mut dot_product = 0.0;
-                    for r in head_start..head_end {
-                        dot_product += keys[(r, i)] * queries[(r, j)];
-                    }
-                    score_matrix[(i, j)] = dot_product / (self.head_dim as f32).sqrt();
-                }
-            }
-
-            for t in 0..seq_len {
-                for j in (t+1)..seq_len {
-                    score_matrix[(j, t)] = f32::NEG_INFINITY;
-                }
-            }
-
-            score_matrix.softmax_columns();
-            attn_probs_by_head.push(score_matrix.clone());
-
-            for i in 0..seq_len {
-                for r in head_start..head_end {
-                    let mut weighted_sum = 0.0;
-                    for j in 0..seq_len {
-                        weighted_sum += values[(r, j)] * score_matrix[(j, i)];
-                    }
-                    attn_output[(r, i)] = weighted_sum;
-                }
-            }
+            let (m_vec, l_vec) = flash_attention_forward_head(
+                &queries, &keys, &values, &mut attn_output,
+                head_start, head_end, self.head_dim, seq_len,
+            );
+            attn_m_by_head.push(m_vec);
+            attn_l_by_head.push(l_vec);
         }
 
         let mut attn_projected = Matrix::matmul(&self.attn_wo, &attn_output);
@@ -209,7 +377,8 @@ impl GPT {
                 keys,
                 values,
                 attn_output,
-                attn_probs_by_head,
+                attn_m_by_head,
+                attn_l_by_head,
                 mlp_residual_input,
                 mlp_norm,
                 mlp_rms,
@@ -282,63 +451,13 @@ impl GPT {
         for h in 0..self.n_head {
             let head_start = h * self.head_dim;
             let head_end = head_start + self.head_dim;
-            let attn_probs = &cache.attn_probs_by_head[h];
-
-            for r in head_start..head_end {
-                for i in 0..seq_len {
-                    let mut weighted_sum = 0.0;
-                    for j in 0..seq_len {
-                        weighted_sum += attn_output_grad[(r, j)] * attn_probs[(i, j)];
-                    }
-                    values_grad[(r, i)] = weighted_sum;
-                }
-            }
-
-            let mut attn_probs_grad = Matrix::new(seq_len, seq_len);
-            for i in 0..seq_len {
-                for j in 0..seq_len {
-                    let mut dot_product = 0.0;
-                    for r in head_start..head_end {
-                        dot_product += cache.values[(r, i)] * attn_output_grad[(r, j)];
-                    }
-                    attn_probs_grad[(i, j)] = dot_product;
-                }
-            }
-
-            let mut score_matrix_grad = Matrix::new(seq_len, seq_len);
-            for col in 0..seq_len {
-                let mut dot = 0.0;
-                for row in 0..seq_len {
-                    dot += attn_probs_grad[(row, col)] * attn_probs[(row, col)];
-                }
-
-                for row in 0..seq_len {
-                    score_matrix_grad[(row, col)] =
-                        attn_probs[(row, col)] *
-                        (attn_probs_grad[(row, col)] - dot);
-                }
-            }
-
-            let scale = 1.0f32 / (self.head_dim as f32).sqrt();
-            for r in head_start..head_end {
-                for i in 0..seq_len {
-                    let mut weighted_sum = 0.0;
-                    for j in 0..seq_len {
-                        weighted_sum += cache.keys[(r, j)] * score_matrix_grad[(j, i)];
-                    }
-                    queries_grad[(r, i)] = weighted_sum * scale;
-                }
-            }
-
-            for r in head_start..head_end {
-                for i in 0..seq_len {
-                    let mut weighted_sum = 0.0;
-                    for j in 0..seq_len {
-                        weighted_sum += cache.queries[(r, j)] * score_matrix_grad[(i, j)];
-                    }
-                    keys_grad[(r, i)] = weighted_sum * scale;
-                }
-            }
+            flash_attention_backward_head(
+                &attn_output_grad,
+                &cache.queries, &cache.keys, &cache.values, &cache.attn_output,
+                &cache.attn_m_by_head[h], &cache.attn_l_by_head[h],
+                &mut queries_grad, &mut keys_grad, &mut values_grad,
+                head_start, head_end, self.head_dim, seq_len,
+            );
         }
 
         let d_attn_wq = Matrix::matmul(&queries_grad, &cache.attn_norm.transpose());

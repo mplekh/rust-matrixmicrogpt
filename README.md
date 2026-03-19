@@ -1,18 +1,21 @@
-# rust-matrixmicrogpt
+# rust-flashmicrogpt
 
-A small GPT-style language model training prototype in Rust, using a hand-written matrix backend (column-major storage, no external tensor framework).
+A small GPT-style language model training prototype in Rust, using a hand-written matrix backend (column-major storage, no external tensor framework) and a FlashAttention-style attention implementation.
 
 ## Origin
 
 This project is based on:
 
 - Andrej Karpathy's `microgpt` concept and reference implementation.
+- The [FlashAttention](https://github.com/Dao-AILab/flash-attention) algorithm (Dao et al., 2022).
 
 ## How this version is different
 
 - Uses an explicit `Matrix` module (`src/algebra.rs`) instead of a tape/autodiff node graph.
 - Keeps computations in matrix form for forward and backward passes (`src/model.rs`).
 - Uses column-major matrix storage for performance.
+- Implements FlashAttention-style tiled attention with online softmax — the full N×N attention matrix is never materialized.
+- The backward pass recomputes attention weights on-the-fly from Q, K, V and stored per-query statistics (max, sum-of-exponentials), instead of loading stored attention probability matrices.
 - Preserves reference training/inference behavior and sampling outputs as closely as possible while using matrix code paths.
 
 ## What this program does
@@ -34,7 +37,7 @@ This project is based on:
 - Token embedding (`wte`) + positional embedding (`wpe`).
 - One attention block:
   - RMSNorm
-  - Multi-head causal self-attention (`wq`, `wk`, `wv`, `wo`)
+  - Multi-head causal self-attention (`wq`, `wk`, `wv`, `wo`) using FlashAttention
   - Residual connection
 - One MLP block:
   - RMSNorm
@@ -42,12 +45,17 @@ This project is based on:
   - Residual connection
 - Final projection to vocabulary logits (`lm_head`).
 
-3. Math primitives (`src/algebra.rs`)
+3. FlashAttention (`src/model.rs`)
+- Tiled forward pass: processes Q, K, V in blocks (tile size 4), using online softmax to incrementally compute attention output without allocating the full attention matrix.
+- Stores only per-query max and sum-of-exponentials (2N floats per head) instead of the full N×N attention probability matrix.
+- Tiled backward pass: recomputes attention scores and probabilities on-the-fly from Q, K, V and the stored statistics, then accumulates gradients for Q, K, V in a single pass.
+
+4. Math primitives (`src/algebra.rs`)
 - Column-major `Matrix` type.
 - Core ops: matmul, transpose, ReLU, softmax-by-column, scaling.
 - RMSNorm forward/backward utilities.
 
-4. Training loop (`src/main.rs`)
+5. Training loop (`src/main.rs`)
 - For each step, creates a token sequence:
   - `[BOS] + encoded_document + [BOS]`
   - truncated to the model block size before the final BOS.
@@ -56,7 +64,7 @@ This project is based on:
 - Backward pass to compute gradients for all parameters.
 - Parameter update with Adam-like optimizer (`step_all`).
 
-5. Inference (`src/main.rs`)
+6. Inference (`src/main.rs`)
 - Starts from BOS.
 - Repeats:
   - forward pass on current prefix
