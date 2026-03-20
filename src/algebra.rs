@@ -113,6 +113,11 @@ impl Matrix {
         }
     }
 
+    pub fn elementwise_dot(a: &Matrix, b: &Matrix) -> f32 {
+        assert_eq!(a.data.len(), b.data.len());
+        a.data.iter().zip(b.data.iter()).map(|(x, y)| x * y).sum()
+    }
+
     pub fn softmax_columns(&mut self) {
         let maxv = self.colwise_max();
         self.sub_colwise(&maxv);

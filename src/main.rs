@@ -11,7 +11,7 @@ const RANDOM_SEED: u32 = 42;
 const BLOCK_SIZE: usize = 16;
 const EMBEDDING_DIM: usize = 16;
 const NUM_HEADS: usize = 4;
-const NUM_STEPS: usize = 1000;
+const NUM_STEPS: usize = 50000;
 const NUM_SAMPLES: usize = 20;
 const TEMPERATURE: f32 = 0.5;
 
@@ -71,7 +71,14 @@ fn main() {
         + model.attn_wv.data.len()
         + model.attn_wo.data.len()
         + model.mlp_fc1.data.len()
-        + model.mlp_fc2.data.len();
+        + model.mlp_fc2.data.len()
+        + model.hc_attn_t.data.len()
+        + model.hc_attn_alpha.data.len()
+        + model.hc_attn_beta.data.len()
+        + model.hc_mlp_t.data.len()
+        + model.hc_mlp_alpha.data.len()
+        + model.hc_mlp_beta.data.len()
+        + model.hc_contract.data.len();
     println!("Num params: {}", num_params);
 
     // ------------------------------------------------------------

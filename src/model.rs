@@ -2,6 +2,7 @@ use crate::algebra::*;
 use crate::mt19937_rng::PythonRandom;
 
 const FLASH_BLOCK: usize = 4;
+const N_STREAMS: usize = 2;
 
 fn ceil_div(a: usize, b: usize) -> usize {
     (a + b - 1) / b
@@ -23,7 +24,10 @@ pub struct Cache {
     pub embeddings: Matrix,
     pub embed_rms: Vec<f32>,
 
-    pub attn_residual_input: Matrix,
+    // HC attention stage
+    pub hc_attn_mixed: [Matrix; 2],
+    pub hc_attn_y: Matrix,
+    pub hc_attn_aggregated: Matrix,
     pub attn_norm: Matrix,
     pub attn_rms: Vec<f32>,
 
@@ -34,12 +38,19 @@ pub struct Cache {
     pub attn_m_by_head: Vec<Vec<f32>>,
     pub attn_l_by_head: Vec<Vec<f32>>,
 
-    pub mlp_residual_input: Matrix,
+    // HC MLP stage
+    pub hc_mlp_streams_in: [Matrix; 2],
+    pub hc_mlp_mixed: [Matrix; 2],
+    pub hc_mlp_y: Matrix,
+    pub hc_mlp_aggregated: Matrix,
     pub mlp_norm: Matrix,
     pub mlp_rms: Vec<f32>,
 
     pub mlp_hidden: Matrix,
     pub mlp_hidden_relu: Matrix,
+
+    // HC contraction
+    pub hc_streams_final: [Matrix; 2],
     pub final_hidden: Matrix,
 }
 
@@ -65,6 +76,15 @@ pub struct GPT {
     pub mlp_fc2: Matrix,
 
     pub lm_head: Matrix,
+
+    // mHC parameters
+    pub hc_attn_t: Matrix,
+    pub hc_attn_alpha: Matrix,
+    pub hc_attn_beta: Matrix,
+    pub hc_mlp_t: Matrix,
+    pub hc_mlp_alpha: Matrix,
+    pub hc_mlp_beta: Matrix,
+    pub hc_contract: Matrix,
 
     pub adam: Vec<AdamState>,
 }
@@ -255,6 +275,54 @@ fn flash_attention_backward_head(
     }
 }
 
+// ------------------------------------------------------------
+// mHC helpers
+// ------------------------------------------------------------
+
+/// Mix two streams with doubly-stochastic matrix [[t, 1-t], [1-t, t]]
+fn hc_mix(streams: &[Matrix; 2], t: f32) -> [Matrix; 2] {
+    let n = streams[0].data.len();
+    let mut mixed0 = Matrix::new(streams[0].rows, streams[0].cols);
+    let mut mixed1 = Matrix::new(streams[0].rows, streams[0].cols);
+    let omt = 1.0 - t;
+    for i in 0..n {
+        mixed0.data[i] = t * streams[0].data[i] + omt * streams[1].data[i];
+        mixed1.data[i] = omt * streams[0].data[i] + t * streams[1].data[i];
+    }
+    [mixed0, mixed1]
+}
+
+/// Aggregate two streams into one: alpha[0]*s[0] + alpha[1]*s[1]
+fn hc_aggregate(streams: &[Matrix; 2], alpha: &Matrix) -> Matrix {
+    let a0 = alpha[(0, 0)];
+    let a1 = alpha[(1, 0)];
+    let n = streams[0].data.len();
+    let mut out = Matrix::new(streams[0].rows, streams[0].cols);
+    for i in 0..n {
+        out.data[i] = a0 * streams[0].data[i] + a1 * streams[1].data[i];
+    }
+    out
+}
+
+/// Distribute sublayer output y back to streams: streams[i] = mixed[i] + beta[i] * y
+fn hc_distribute(mixed: &[Matrix; 2], y: &Matrix, beta: &Matrix) -> [Matrix; 2] {
+    let b0 = beta[(0, 0)];
+    let b1 = beta[(1, 0)];
+    let n = mixed[0].data.len();
+    let mut s0 = Matrix::new(mixed[0].rows, mixed[0].cols);
+    let mut s1 = Matrix::new(mixed[0].rows, mixed[0].cols);
+    for i in 0..n {
+        s0.data[i] = mixed[0].data[i] + b0 * y.data[i];
+        s1.data[i] = mixed[1].data[i] + b1 * y.data[i];
+    }
+    [s0, s1]
+}
+
+/// Contract two streams into one: w[0]*s[0] + w[1]*s[1]
+fn hc_contract(streams: &[Matrix; 2], weights: &Matrix) -> Matrix {
+    hc_aggregate(streams, weights)
+}
+
 impl GPT {
 
     fn init(rows: usize, cols: usize, rng: &mut PythonRandom) -> Matrix {
@@ -271,7 +339,7 @@ impl GPT {
 
         let head_dim = n_embd / n_head;
 
-        let params = vec![
+        let mut params = vec![
             Self::init(vocab_size, n_embd, rng), // wte
             Self::init(block_size, n_embd, rng), // wpe
             Self::init(vocab_size, n_embd, rng), // lm_head
@@ -282,6 +350,45 @@ impl GPT {
             Self::init(4*n_embd, n_embd, rng),   // fc1
             Self::init(n_embd, 4*n_embd, rng),   // fc2
         ];
+
+        // mHC parameters with deterministic initialization
+        // hc_attn_t: sigmoid(0.0) = 0.5 → A = [[0.5, 0.5], [0.5, 0.5]]
+        let mut hc_attn_t = Matrix::new(1, 1);
+        hc_attn_t[(0, 0)] = 0.0;
+        params.push(hc_attn_t);
+
+        // hc_attn_alpha: [0.5, 0.5] → equal aggregation
+        let mut hc_attn_alpha = Matrix::new(N_STREAMS, 1);
+        hc_attn_alpha[(0, 0)] = 0.5;
+        hc_attn_alpha[(1, 0)] = 0.5;
+        params.push(hc_attn_alpha);
+
+        // hc_attn_beta: [1.0, 1.0] → full sublayer output to both streams
+        let mut hc_attn_beta = Matrix::new(N_STREAMS, 1);
+        hc_attn_beta[(0, 0)] = 1.0;
+        hc_attn_beta[(1, 0)] = 1.0;
+        params.push(hc_attn_beta);
+
+        // hc_mlp_t: same as attn
+        let mut hc_mlp_t = Matrix::new(1, 1);
+        hc_mlp_t[(0, 0)] = 0.0;
+        params.push(hc_mlp_t);
+
+        let mut hc_mlp_alpha = Matrix::new(N_STREAMS, 1);
+        hc_mlp_alpha[(0, 0)] = 0.5;
+        hc_mlp_alpha[(1, 0)] = 0.5;
+        params.push(hc_mlp_alpha);
+
+        let mut hc_mlp_beta = Matrix::new(N_STREAMS, 1);
+        hc_mlp_beta[(0, 0)] = 1.0;
+        hc_mlp_beta[(1, 0)] = 1.0;
+        params.push(hc_mlp_beta);
+
+        // hc_contract: [0.5, 0.5] → equal contraction
+        let mut hc_contract_w = Matrix::new(N_STREAMS, 1);
+        hc_contract_w[(0, 0)] = 0.5;
+        hc_contract_w[(1, 0)] = 0.5;
+        params.push(hc_contract_w);
 
         let adam = params.iter()
             .map(|p| AdamState {
@@ -303,6 +410,14 @@ impl GPT {
             attn_wo: params[6].clone(),
             mlp_fc1: params[7].clone(),
             mlp_fc2: params[8].clone(),
+
+            hc_attn_t: params[9].clone(),
+            hc_attn_alpha: params[10].clone(),
+            hc_attn_beta: params[11].clone(),
+            hc_mlp_t: params[12].clone(),
+            hc_mlp_alpha: params[13].clone(),
+            hc_mlp_beta: params[14].clone(),
+            hc_contract: params[15].clone(),
 
             adam,
         }
@@ -327,9 +442,20 @@ impl GPT {
 
         let (embed_norm, embed_rms) = rmsnorm(&embeddings);
 
-        // Attention
-        let attn_residual_input = embed_norm.clone();
-        let (attn_norm, attn_rms) = rmsnorm(&attn_residual_input);
+        // === Expand to N_STREAMS ===
+        let streams: [Matrix; 2] = [embed_norm.clone(), embed_norm.clone()];
+
+        // === Attention sublayer with mHC ===
+
+        // 1. Mix with doubly-stochastic matrix
+        let t_attn = 1.0 / (1.0 + (-self.hc_attn_t[(0, 0)]).exp()); // sigmoid
+        let hc_attn_mixed = hc_mix(&streams, t_attn);
+
+        // 2. Aggregate to single stream
+        let hc_attn_aggregated = hc_aggregate(&hc_attn_mixed, &self.hc_attn_alpha);
+
+        // 3. Attention sublayer
+        let (attn_norm, attn_rms) = rmsnorm(&hc_attn_aggregated);
 
         let queries = Matrix::matmul(&self.attn_wq, &attn_norm);
         let keys = Matrix::matmul(&self.attn_wk, &attn_norm);
@@ -350,17 +476,35 @@ impl GPT {
             attn_l_by_head.push(l_vec);
         }
 
-        let mut attn_projected = Matrix::matmul(&self.attn_wo, &attn_output);
-        attn_projected.add_inplace(&attn_residual_input);
+        let hc_attn_y = Matrix::matmul(&self.attn_wo, &attn_output);
 
-        let mlp_residual_input = attn_projected.clone();
-        let (mlp_norm, mlp_rms) = rmsnorm(&mlp_residual_input);
+        // 4. Distribute to streams
+        let streams_after_attn = hc_distribute(&hc_attn_mixed, &hc_attn_y, &self.hc_attn_beta);
 
-        // MLP
+        // === MLP sublayer with mHC ===
+
+        let hc_mlp_streams_in = streams_after_attn.clone();
+
+        // 5. Mix
+        let t_mlp = 1.0 / (1.0 + (-self.hc_mlp_t[(0, 0)]).exp()); // sigmoid
+        let hc_mlp_mixed = hc_mix(&hc_mlp_streams_in, t_mlp);
+
+        // 6. Aggregate
+        let hc_mlp_aggregated = hc_aggregate(&hc_mlp_mixed, &self.hc_mlp_alpha);
+
+        // 7. MLP sublayer
+        let (mlp_norm, mlp_rms) = rmsnorm(&hc_mlp_aggregated);
+
         let mlp_hidden = Matrix::matmul(&self.mlp_fc1, &mlp_norm);
         let mlp_hidden_relu = mlp_hidden.relu();
-        let mut final_hidden = Matrix::matmul(&self.mlp_fc2, &mlp_hidden_relu);
-        final_hidden.add_inplace(&mlp_residual_input);
+        let hc_mlp_y = Matrix::matmul(&self.mlp_fc2, &mlp_hidden_relu);
+
+        // 8. Distribute
+        let streams_after_mlp = hc_distribute(&hc_mlp_mixed, &hc_mlp_y, &self.hc_mlp_beta);
+
+        // === Contraction ===
+        let hc_streams_final = streams_after_mlp.clone();
+        let final_hidden = hc_contract(&hc_streams_final, &self.hc_contract);
 
         let logits = Matrix::matmul(&self.lm_head, &final_hidden);
 
@@ -370,7 +514,9 @@ impl GPT {
                 seq_len,
                 embeddings,
                 embed_rms,
-                attn_residual_input,
+                hc_attn_mixed,
+                hc_attn_y,
+                hc_attn_aggregated,
                 attn_norm,
                 attn_rms,
                 queries,
@@ -379,11 +525,15 @@ impl GPT {
                 attn_output,
                 attn_m_by_head,
                 attn_l_by_head,
-                mlp_residual_input,
+                hc_mlp_streams_in,
+                hc_mlp_mixed,
+                hc_mlp_y,
+                hc_mlp_aggregated,
                 mlp_norm,
                 mlp_rms,
                 mlp_hidden,
                 mlp_hidden_relu,
+                hc_streams_final,
                 final_hidden,
             },
             logits,
@@ -419,13 +569,44 @@ impl GPT {
     pub fn backward(&self, cache: &Cache, dlogits: &Matrix) -> Vec<Matrix> {
         let seq_len = cache.seq_len;
         let mut grads: Vec<Matrix> = vec![];
-        let d_lm_head = Matrix::matmul(dlogits, &cache.final_hidden.transpose());
-        let logits_grad_input = Matrix::matmul(&self.lm_head.transpose(), dlogits);
-        let mlp_residual_grad = logits_grad_input.clone();
 
-        // MLP
-        let mlp_hidden_relu_grad = Matrix::matmul(&self.mlp_fc2.transpose(), &logits_grad_input);
-        let d_mlp_fc2 = Matrix::matmul(&logits_grad_input, &cache.mlp_hidden_relu.transpose());
+        let d_lm_head = Matrix::matmul(dlogits, &cache.final_hidden.transpose());
+        let d_final_hidden = Matrix::matmul(&self.lm_head.transpose(), dlogits);
+
+        // === Contraction backward ===
+        let mut d_streams_final: [Matrix; 2] = [
+            Matrix::new(self.n_embd, seq_len),
+            Matrix::new(self.n_embd, seq_len),
+        ];
+        let mut d_hc_contract = Matrix::new(N_STREAMS, 1);
+        for s in 0..N_STREAMS {
+            let w = self.hc_contract[(s, 0)];
+            for i in 0..d_final_hidden.data.len() {
+                d_streams_final[s].data[i] = w * d_final_hidden.data[i];
+            }
+            d_hc_contract[(s, 0)] = Matrix::elementwise_dot(&d_final_hidden, &cache.hc_streams_final[s]);
+        }
+
+        // === MLP post-distribution backward ===
+        // streams_final[i] = mixed_mlp[i] + beta_mlp[i] * y_mlp
+        let mut d_mlp_mixed: [Matrix; 2] = [
+            d_streams_final[0].clone(),
+            d_streams_final[1].clone(),
+        ];
+        // d_y_mlp = beta[0]*d_streams[0] + beta[1]*d_streams[1]
+        let mut d_y_mlp = Matrix::new(self.n_embd, seq_len);
+        let mut d_hc_mlp_beta = Matrix::new(N_STREAMS, 1);
+        for s in 0..N_STREAMS {
+            let b = self.hc_mlp_beta[(s, 0)];
+            for i in 0..d_y_mlp.data.len() {
+                d_y_mlp.data[i] += b * d_streams_final[s].data[i];
+            }
+            d_hc_mlp_beta[(s, 0)] = Matrix::elementwise_dot(&d_streams_final[s], &cache.hc_mlp_y);
+        }
+
+        // === MLP sublayer backward ===
+        let d_mlp_fc2 = Matrix::matmul(&d_y_mlp, &cache.mlp_hidden_relu.transpose());
+        let mlp_hidden_relu_grad = Matrix::matmul(&self.mlp_fc2.transpose(), &d_y_mlp);
         let mut mlp_hidden_grad = Matrix::new(cache.mlp_hidden.rows, cache.mlp_hidden.cols);
         for idx in 0..mlp_hidden_grad.data.len() {
             mlp_hidden_grad.data[idx] =
@@ -436,14 +617,61 @@ impl GPT {
 
         let mlp_norm_grad = Matrix::matmul(&self.mlp_fc1.transpose(), &mlp_hidden_grad);
         let d_mlp_fc1 = Matrix::matmul(&mlp_hidden_grad, &cache.mlp_norm.transpose());
-        let mut attn_input_grad =
-            rmsnorm_backward(&mlp_norm_grad, &cache.mlp_residual_input, &cache.mlp_rms);
-        attn_input_grad.add_inplace(&mlp_residual_grad);
-        let attn_residual_grad = attn_input_grad.clone();
+        let d_mlp_aggregated =
+            rmsnorm_backward(&mlp_norm_grad, &cache.hc_mlp_aggregated, &cache.mlp_rms);
 
-        // Attention output
-        let attn_output_grad = Matrix::matmul(&self.attn_wo.transpose(), &attn_input_grad);
-        let d_attn_wo = Matrix::matmul(&attn_input_grad, &cache.attn_output.transpose());
+        // === MLP pre-aggregation backward ===
+        let mut d_hc_mlp_alpha = Matrix::new(N_STREAMS, 1);
+        for s in 0..N_STREAMS {
+            d_hc_mlp_alpha[(s, 0)] = Matrix::elementwise_dot(&d_mlp_aggregated, &cache.hc_mlp_mixed[s]);
+            let a = self.hc_mlp_alpha[(s, 0)];
+            for i in 0..d_mlp_mixed[s].data.len() {
+                d_mlp_mixed[s].data[i] += a * d_mlp_aggregated.data[i];
+            }
+        }
+
+        // === MLP mixing backward ===
+        let t_mlp = 1.0 / (1.0 + (-self.hc_mlp_t[(0, 0)]).exp());
+        let omt_mlp = 1.0 - t_mlp;
+        let n = d_mlp_mixed[0].data.len();
+        let mut d_mlp_streams_in: [Matrix; 2] = [
+            Matrix::new(self.n_embd, seq_len),
+            Matrix::new(self.n_embd, seq_len),
+        ];
+        // A^T = A (symmetric), so: d_in[0] = t*d_mixed[0] + (1-t)*d_mixed[1]
+        for i in 0..n {
+            d_mlp_streams_in[0].data[i] = t_mlp * d_mlp_mixed[0].data[i] + omt_mlp * d_mlp_mixed[1].data[i];
+            d_mlp_streams_in[1].data[i] = omt_mlp * d_mlp_mixed[0].data[i] + t_mlp * d_mlp_mixed[1].data[i];
+        }
+        // d_t gradient
+        let mut d_t_mlp_val = 0.0f32;
+        for i in 0..n {
+            d_t_mlp_val += (d_mlp_mixed[0].data[i] - d_mlp_mixed[1].data[i])
+                         * (cache.hc_mlp_streams_in[0].data[i] - cache.hc_mlp_streams_in[1].data[i]);
+        }
+        let mut d_hc_mlp_t = Matrix::new(1, 1);
+        d_hc_mlp_t[(0, 0)] = d_t_mlp_val * t_mlp * (1.0 - t_mlp); // sigmoid derivative
+
+        // === Attention post-distribution backward ===
+        // d_mlp_streams_in = d_streams_after_attn
+        let mut d_attn_mixed: [Matrix; 2] = [
+            d_mlp_streams_in[0].clone(),
+            d_mlp_streams_in[1].clone(),
+        ];
+        let mut d_y_attn = Matrix::new(self.n_embd, seq_len);
+        let mut d_hc_attn_beta = Matrix::new(N_STREAMS, 1);
+        for s in 0..N_STREAMS {
+            let b = self.hc_attn_beta[(s, 0)];
+            for i in 0..d_y_attn.data.len() {
+                d_y_attn.data[i] += b * d_mlp_streams_in[s].data[i];
+            }
+            d_hc_attn_beta[(s, 0)] = Matrix::elementwise_dot(&d_mlp_streams_in[s], &cache.hc_attn_y);
+        }
+
+        // === Attention sublayer backward ===
+        let d_attn_wo = Matrix::matmul(&d_y_attn, &cache.attn_output.transpose());
+        let attn_output_grad = Matrix::matmul(&self.attn_wo.transpose(), &d_y_attn);
+
         let mut queries_grad = Matrix::new(self.n_embd, seq_len);
         let mut keys_grad = Matrix::new(self.n_embd, seq_len);
         let mut values_grad = Matrix::new(self.n_embd, seq_len);
@@ -463,17 +691,45 @@ impl GPT {
         let d_attn_wq = Matrix::matmul(&queries_grad, &cache.attn_norm.transpose());
         let d_attn_wk = Matrix::matmul(&keys_grad, &cache.attn_norm.transpose());
         let d_attn_wv = Matrix::matmul(&values_grad, &cache.attn_norm.transpose());
-        let mut attn_norm_grad =  Matrix::matmul(&self.attn_wq.transpose(), &queries_grad);
+        let mut attn_norm_grad = Matrix::matmul(&self.attn_wq.transpose(), &queries_grad);
         attn_norm_grad.add_inplace(&Matrix::matmul(&self.attn_wk.transpose(), &keys_grad));
         attn_norm_grad.add_inplace(&Matrix::matmul(&self.attn_wv.transpose(), &values_grad));
 
-        let mut embed_norm_grad =
-            rmsnorm_backward(&attn_norm_grad, &cache.attn_residual_input, &cache.attn_rms);
+        let d_attn_aggregated =
+            rmsnorm_backward(&attn_norm_grad, &cache.hc_attn_aggregated, &cache.attn_rms);
 
-        embed_norm_grad.add_inplace(&attn_residual_grad);
-        let embeddings_grad = rmsnorm_backward(&embed_norm_grad, &cache.embeddings, &cache.embed_rms);
+        // === Attention pre-aggregation backward ===
+        let mut d_hc_attn_alpha = Matrix::new(N_STREAMS, 1);
+        for s in 0..N_STREAMS {
+            d_hc_attn_alpha[(s, 0)] = Matrix::elementwise_dot(&d_attn_aggregated, &cache.hc_attn_mixed[s]);
+            let a = self.hc_attn_alpha[(s, 0)];
+            for i in 0..d_attn_mixed[s].data.len() {
+                d_attn_mixed[s].data[i] += a * d_attn_aggregated.data[i];
+            }
+        }
 
-        // embedding grads
+        // === Attention mixing backward ===
+        let t_attn = 1.0 / (1.0 + (-self.hc_attn_t[(0, 0)]).exp());
+        let omt_attn = 1.0 - t_attn;
+        let mut d_embed_streams: [Matrix; 2] = [
+            Matrix::new(self.n_embd, seq_len),
+            Matrix::new(self.n_embd, seq_len),
+        ];
+        for i in 0..n {
+            d_embed_streams[0].data[i] = t_attn * d_attn_mixed[0].data[i] + omt_attn * d_attn_mixed[1].data[i];
+            d_embed_streams[1].data[i] = omt_attn * d_attn_mixed[0].data[i] + t_attn * d_attn_mixed[1].data[i];
+        }
+        // For single-layer: streams_in[0] = streams_in[1] = embed_norm, so d_t_attn = 0
+        let mut d_hc_attn_t = Matrix::new(1, 1);
+        d_hc_attn_t[(0, 0)] = 0.0;
+
+        // === Expansion backward ===
+        let mut d_embed_norm = d_embed_streams[0].clone();
+        d_embed_norm.add_inplace(&d_embed_streams[1]);
+
+        // === Embedding backward ===
+        let embeddings_grad = rmsnorm_backward(&d_embed_norm, &cache.embeddings, &cache.embed_rms);
+
         let mut d_wte = Matrix::new(self.wte.rows, self.wte.cols);
         let mut d_wpe = Matrix::new(self.wpe.rows, self.wpe.cols);
 
@@ -495,6 +751,13 @@ impl GPT {
         grads.push(d_attn_wo);
         grads.push(d_mlp_fc1);
         grads.push(d_mlp_fc2);
+        grads.push(d_hc_attn_t);
+        grads.push(d_hc_attn_alpha);
+        grads.push(d_hc_attn_beta);
+        grads.push(d_hc_mlp_t);
+        grads.push(d_hc_mlp_alpha);
+        grads.push(d_hc_mlp_beta);
+        grads.push(d_hc_contract);
 
         grads
     }
@@ -521,6 +784,13 @@ impl GPT {
             &mut self.attn_wo,
             &mut self.mlp_fc1,
             &mut self.mlp_fc2,
+            &mut self.hc_attn_t,
+            &mut self.hc_attn_alpha,
+            &mut self.hc_attn_beta,
+            &mut self.hc_mlp_t,
+            &mut self.hc_mlp_alpha,
+            &mut self.hc_mlp_beta,
+            &mut self.hc_contract,
         ];
 
         for param_idx in 0..params.len() {
